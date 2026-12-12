@@ -550,6 +550,7 @@ Simulation::Simulation(const EngineInput& in, std::vector<BiasHook> biasHooks)
         for (int d = 0; d < 3; ++d) v0[a][d] = nd(rng) * std::sqrt(kBoltzmann * cfg_.temperature / mass[a]);
     }
   }
+  invMass_.resize(n_);
   std::vector<float4> hlo(n_, make_float4(0.f, 0.f, 0.f, 0.f));
   for (int a = 0; a < n_; ++a) {
     hp[a] = make_float4((float)pos[a][0], (float)pos[a][1], (float)pos[a][2], 0.0f);
@@ -559,8 +560,9 @@ Simulation::Simulation(const EngineInput& in, std::vector<BiasHook> biasHooks)
       hlo[a] = make_float4((float)(pos[a][0] - (double)hx), (float)(pos[a][1] - (double)hy),
                            (float)(pos[a][2] - (double)hz), 0.0f);
     }
+    invMass_[a] = isSite[a] ? 0.0f : (float)(1.0 / mass[a]);
     hv[a] = isSite[a] ? make_float4(0.f, 0.f, 0.f, 0.f)  // massless: never integrated
-                      : make_float4((float)v0[a][0], (float)v0[a][1], (float)v0[a][2], (float)(1.0 / mass[a]));
+                      : make_float4((float)v0[a][0], (float)v0[a][1], (float)v0[a][2], invMass_[a]);
   }
   pos_.upload(hp, stream_);
   if (cfg_.mixedPrecision) posLo_.upload(hlo, stream_);
@@ -1032,6 +1034,9 @@ Simulation::Simulation(const EngineInput& in, std::vector<BiasHook> biasHooks)
 }
 
 Simulation::~Simulation() {
+  for (auto g : {graph1_, graphBatch_})
+    if (g) cudaGraphExecDestroy(g);
+  for (auto ev : depthEvents_) cudaEventDestroy(ev);
   if (pmeFork_) cudaEventDestroy(pmeFork_);
   if (pmeJoin_) cudaEventDestroy(pmeJoin_);
   if (pmeStream_) cudaStreamDestroy(pmeStream_);
@@ -1276,12 +1281,12 @@ acemd5_bias_context Simulation::make_bias_context(size_t hookIdx, bool withEnerg
   return ctx;
 }
 
-void Simulation::invoke_bias_step_hooks(long step, int phase, bool& dropGraphs, bool& recomputeForces) {
+void Simulation::invoke_bias_step_hooks(long step, long targetStep, int phase, bool& dropGraphs, bool& recomputeForces) {
   if (biasHooks_.empty()) return;
   bool any = false;
   for (const auto& bh : biasHooks_) {
     if (!bh.onStep) continue;
-    if (step == startStep_ || step == cfg_.run || (bh.stepPeriod > 0 && step % bh.stepPeriod == 0)) {
+    if (step == startStep_ || step == targetStep || (bh.stepPeriod > 0 && step % bh.stepPeriod == 0)) {
       any = true;
       break;
     }
@@ -1291,7 +1296,7 @@ void Simulation::invoke_bias_step_hooks(long step, int phase, bool& dropGraphs, 
   for (size_t h = 0; h < biasHooks_.size(); ++h) {
     const auto& bh = biasHooks_[h];
     if (!bh.onStep) continue;
-    if (!(step == startStep_ || step == cfg_.run || (bh.stepPeriod > 0 && step % bh.stepPeriod == 0))) continue;
+    if (!(step == startStep_ || step == targetStep || (bh.stepPeriod > 0 && step % bh.stepPeriod == 0))) continue;
     acemd5_bias_context ctx = make_bias_context(h, true, phase, stream_);
     const int flags = bh.onStep((int64_t)step, &ctx, bh.userData);
     if (flags < 0) fail("external bias hook '%s' failed at step %ld (status %d)", bh.name.c_str(), step, flags);
@@ -1710,20 +1715,101 @@ void Simulation::debug_check(long step, const char* what) {
   if (bad) fail("debug: bad state after %s step %ld", what, step);
 }
 
-void Simulation::run() {
-  if (cfg_.minimize > 0) {
-    minimize(cfg_.minimize);
-    write_namdbin(out("minimized.coor"), download_positions(true));
+void Simulation::set_state(const double* positions_A, const double* velocities_akma,
+                           const double* box_A, const double* tilt_A) {
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  bool boxChanged = false;
+  std::array<double, 3> newDims = boxDims_;
+  std::array<double, 3> newTilt = boxTilt_;
+  if (box_A) {
+    for (int d = 0; d < 3; ++d) {
+      if (box_A[d] != boxDims_[d]) boxChanged = true;
+      newDims[d] = box_A[d];
+    }
   }
+  if (tilt_A) {
+    for (int d = 0; d < 3; ++d) {
+      if (tilt_A[d] != boxTilt_[d]) boxChanged = true;
+      newTilt[d] = tilt_A[d];
+    }
+  }
+  if (boxChanged && !nonperiodic_) {
+    boxDims_ = newDims;
+    boxTilt_ = newTilt;
+    box_ = make_box(boxDims_, boxTilt_);
+    const EspSplit* esp = nullptr;
+    if (esp_.bcc) {
+      esp_.rc = espRc0_ * boxDims_[0] / designBox_[0];
+      esp = &esp_;
+    }
+    if (!nonbonded_->set_box(box_, esp, stream_)) {
+      nonbonded_ = std::make_unique<Nonbonded>(top_, np_, box_, rigidBody_);
+      forceNb_.resize(nonbonded_->force_stride());
+    }
+    if (pme_) pme_->set_box(boxDims_, stream_);
+    if (disp_ && disp_->coulomb()) {
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+      disp_->set_box(boxDims_, boxTilt_);
+    }
+  }
+  if (positions_A) {
+    std::vector<float4> hp(n_), hlo(n_, make_float4(0.f, 0.f, 0.f, 0.f));
+    for (int a = 0; a < n_; ++a) {
+      const double px = positions_A[3 * a + 0];
+      const double py = positions_A[3 * a + 1];
+      const double pz = positions_A[3 * a + 2];
+      hp[a] = make_float4((float)px, (float)py, (float)pz, 0.0f);
+      if (cfg_.mixedPrecision) {
+        volatile float hx = hp[a].x, hy = hp[a].y, hz = hp[a].z;
+        hlo[a] = make_float4((float)(px - (double)hx), (float)(py - (double)hy), (float)(pz - (double)hz), 0.0f);
+      }
+    }
+    pos_.upload(hp, stream_);
+    if (cfg_.mixedPrecision) posLo_.upload(hlo, stream_);
+    images_.zero(stream_);
+    if (!nonperiodic_) wrap_coordinates();
+    update_vsites(stream_);
+  }
+  if (velocities_akma) {
+    std::vector<float4> hv(n_);
+    for (int a = 0; a < n_; ++a) {
+      hv[a] = (invMass_[a] == 0.0f)
+                  ? make_float4(0.f, 0.f, 0.f, 0.f)
+                  : make_float4((float)velocities_akma[3 * a + 0], (float)velocities_akma[3 * a + 1],
+                                (float)velocities_akma[3 * a + 2], invMass_[a]);
+    }
+    vel_.upload(hv, stream_);
+    velocitiesFromTemperature_ = false;
+  }
+  if (positions_A || boxChanged) {
+    nonbonded_->update(pos_.data(), true, stream_);
+  }
+  drop_graphs();
+  guardedEligible_ = guardedStreams_ && pme_ && pme_->supports_guarded_spread(nonbonded_->cells(), box_);
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+double Simulation::potential_energy() {
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  biasPhase_ = ACEMD5_BIAS_PHASE_RECOMPUTE;
+  compute_forces(true, true, true, 0);
+  biasPhase_ = ACEMD5_BIAS_PHASE_MD;
+  return download_energies().potential();
+}
+
+void Simulation::recompute_forces(bool dropGraphsFlag) {
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  if (dropGraphsFlag) drop_graphs();
+  biasPhase_ = ACEMD5_BIAS_PHASE_RECOMPUTE;
+  compute_forces(false, true, false, 0);
+  biasPhase_ = ACEMD5_BIAS_PHASE_MD;
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void Simulation::ensure_run_initialized() {
+  if (runInitialized_) return;
   const long start = startStep_;
-  if (cfg_.run <= start && !(cfg_.stepzero && start == 0)) {
-    write_restart(start);
-    currentStep_ = start;
-    return;
-  }
   {
-    // As ACEMD 4: outputs are appended to only when a run actually continues from restart.chk; otherwise (no
-    // `restart`, or `restart` without a checkpoint) previous outputs are backed up
     const bool append = resumedFromCheckpoint_;
     const long p = cfg_.trajectoryperiod;
     if (!append) for (auto* f : {"output.csv", cfg_.trajectoryfile.c_str(), cfg_.trajvelocityfile.c_str(),
@@ -1750,17 +1836,16 @@ void Simulation::run() {
     traj_ = open(cfg_.trajectoryfile);
     trajVel_ = open(cfg_.trajvelocityfile);
     trajForce_ = open(cfg_.trajforcefile);
-    log_printf("# Running steps %ld to %ld; log, trajectory and restart.chk every %ld steps\n", start + 1, cfg_.run, p);
   }
   wallStart_ = wallLast_ = wall_seconds();
   stepStartTiming_ = stepLast_ = start;
-  // Langevin random numbers and restraint k(step) are keyed on the absolute step (continuing from restart.chk)
+  currentStep_ = start;
   integrator_->set_step((uint64_t)start + 1, stream_);
   {
     biasPhase_ = ACEMD5_BIAS_PHASE_STEP0;
     compute_forces(true);
     bool dropGraphs0 = false, recomputeForces0 = false;
-    invoke_bias_step_hooks(start, ACEMD5_BIAS_PHASE_STEP0, dropGraphs0, recomputeForces0);
+    invoke_bias_step_hooks(start, start, ACEMD5_BIAS_PHASE_STEP0, dropGraphs0, recomputeForces0);
     if (recomputeForces0) {
       biasPhase_ = ACEMD5_BIAS_PHASE_RECOMPUTE;
       compute_forces(true);
@@ -1772,8 +1857,9 @@ void Simulation::run() {
                                                                     float(0.5 * cfg_.timestep / kAkmaFs));
     CUDA_CHECK_LAUNCH();
     if (constraints_) constraints_->velocities(pos_.data(), vel_.data(), stream_);
+    velocitiesFromTemperature_ = false;
   }
-  if (const char* path = std::getenv("ACEMD_DUMP_FORCES")) {  // step-0 total forces, n x float4, for accuracy tests
+  if (const char* path = std::getenv("ACEMD_DUMP_FORCES")) {
     if (std::getenv("ACEMD_DUMP_FORCES_ONLY")) compute_forces(false);
     std::vector<float4> f;
     force_.download(f, stream_);
@@ -1787,168 +1873,141 @@ void Simulation::run() {
     write_trajectories(0);
   }
 
-  using clock = std::chrono::steady_clock;
-  auto t0 = clock::now();
-  // One MD step in ACEMD 2's order. Ordinary steps (no energies, no coordinate wrap) are
-  // captured once per PME phase as a CUDA graph and replayed.
-  // exactVel: materialize constrained, zero-COM velocities when they are observed.
-  // Between observations keep the translational mode: uniform Langevin damping and all
-  // forces/constraints depend only on relative coordinates, so internal dynamics are unchanged
-  // in exact arithmetic. Mesh-phase and floating-point errors are documented in LOG.md.
   const char* preclear = std::getenv("ACEMD_EARLY_FORCE_NODES");
-  // An owner kernel reads atom-order positions only. If chosen, launch it
-  // as soon as constraints finish, before the cell order needed by pairs.
   const int requested = preclear ? std::atoi(preclear) : (esp_.bcc ? (bonded_->fuses_corrections() ? 7 : 3) : 0);
   if (requested < 0 || requested > 7) fail("ACEMD_EARLY_FORCE_NODES must be 0..7");
-  const int eligible = requested & ((pme_ && pme_->needs_grid_clear()) ? 7 : 6);
+  eligible_ = requested & ((pme_ && pme_->needs_grid_clear()) ? 7 : 6);
   const char* guardedOpt = std::getenv("ACEMD_EARLY_SPREAD");
-  const int guarded = guardedOpt ? std::atoi(guardedOpt) : 1;
-  if (guarded < 0 || guarded > 2) fail("ACEMD_EARLY_SPREAD must be 0..2");
-  // The cell grid can be rebuilt by the barostat (a new Nonbonded object): anything taken from nonbonded_ must be
-  // fetched again after a rebuild, not cached across steps.
-  bool guardedEligible = guarded && (eligible & 1) && pme_ &&
-                         pme_->supports_guarded_spread(nonbonded_->cells(), box_);
-  const bool guardedStreams = guardedEligible;  // the late-mesh stream exists only if eligible at the start
-  if (guardedEligible && guarded == 2) {
+  guarded_ = guardedOpt ? std::atoi(guardedOpt) : 1;
+  if (guarded_ < 0 || guarded_ > 2) fail("ACEMD_EARLY_SPREAD must be 0..2");
+  guardedEligible_ = guarded_ && (eligible_ & 1) && pme_ &&
+                     pme_->supports_guarded_spread(nonbonded_->cells(), box_);
+  guardedStreams_ = guardedEligible_;
+  if (guardedEligible_ && guarded_ == 2) {
     int low, high;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&low, &high));
     CUDA_CHECK(cudaStreamCreateWithPriority(&lateMeshStream_, cudaStreamNonBlocking, high));
     CUDA_CHECK(cudaEventCreateWithFlags(&gridZeroJoin_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&lateMeshJoin_, cudaEventDisableTiming));
   }
-  // The specialization uses the same M-SHAKE and Langevin random stream, but
-  // folds out code for mixed precision, SETTLE and the unthermostatted integrator.
-  // Keep untested pathways on the generic drift.
-  const bool specializeMiddle = esp_.bcc && !box_.tri && !nonbonded_->small() && !cfg_.barostat &&
+  specializeMiddle_ = esp_.bcc && !box_.tri && !nonbonded_->small() && !cfg_.barostat &&
       !cfg_.deterministic && !cfg_.ljpme && !cfg_.fastmode && !disp_ &&
-      !gb_ && !restraints_ && !nRepulsions_ && biasHooks_.empty() && !forceExt_.size() && !vsiteAtom_.size() && !top_.charmm && !resumedFromCheckpoint_;
-  auto stepBody = [&](long step, bool energyStep, bool wrapStep, bool exactVel) {
-    int* const rebuildFlag = nonbonded_->rebuild_flag();  // the current Nonbonded's (the barostat may replace it)
-    // Force/mesh scratch from the preceding step is now dead; clear it on
-    // independent streams while the new positions are being computed.
-    int active = energyStep ? 0 : eligible;
-    const bool earlySpread = guardedEligible && (active & 1) && !wrapStep && !exactVel;
-    if (earlySpread) active |= 8;
-    if (active & 1) {
-      CUDA_CHECK(cudaEventRecord(pmeFork_, stream_));
-      CUDA_CHECK(cudaStreamWaitEvent(pmeStream_, pmeFork_, 0));
-      pme_->clear_grid(pmeStream_);
-      if (earlySpread && guarded == 2) CUDA_CHECK(cudaEventRecord(gridZeroJoin_, pmeStream_));
-    }
-    if (active & 2) {
-      CUDA_CHECK(cudaEventRecord(bondFork_, stream_));
-      CUDA_CHECK(cudaStreamWaitEvent(bondStream_, bondFork_, 0));
-      forceNb_.zero(bondStream_);
-      CUDA_CHECK(cudaEventRecord(nbZeroJoin_, bondStream_));
-    }
-    // 1. kick + drift, constrain positions
-    if (constraints_ && (pos_lo() || !std::getenv("ACEMD_UNFUSED_DRIFT"))) {
-      constraints_->kick_drift(pos_.data(), pos_lo(), vel_.data(), force_.data(), integrator_->step_data(), stream_, rebuildFlag,
-                               integrator_->middle_params(), specializeMiddle);
-    } else {
-      integrator_->kick_drift(pos_.data(), posOld_.data(), vel_.data(), force_.data(), stream_, rebuildFlag, pos_lo());
-      if (constraints_) constraints_->positions(pos_.data(), posOld_.data(), vel_.data(), stream_);
-    }
-    update_vsites(stream_);
-    // LJ-PME dispersion mesh: it needs only the drifted positions, so start it now (off the critical path).
-    // Energy steps start it in compute_forces, after the energy accumulators are cleared.
-    if (disp_ && !energyStep) { launch_dispersion(false); dispLaunched_ = true; }
-    // 2. cells: update, or rehash + bpairs (decided on the device)
-    if (wrapStep) wrap_coordinates();
-    // Bonded terms only read the constrained physical positions, not cells.
-    if (active & 4) {
-      CUDA_CHECK(cudaEventRecord(bondFork_, stream_));
-      CUDA_CHECK(cudaStreamWaitEvent(bondStream_, bondFork_, 0));
-      bonded_->compute(pos_.data(), box_, energy_.data(), false, bondStream_,
-                       bonded_->fuses_corrections() ? nonbonded_->sparse_correction_view() : BccCorrectionsView{});
-      launch_restraints(false, bondStream_);
-      CUDA_CHECK(cudaEventRecord(bondJoin_, bondStream_));
-    }
-    const float driftDt = float(cfg_.timestep/kAkmaFs);
-    if (earlySpread) {
-      nonbonded_->update_displacement(pos_.data(), false, stream_, true);
-      CUDA_CHECK(cudaEventRecord(pmeFork_, stream_));
-      CUDA_CHECK(cudaStreamWaitEvent(pmeStream_, pmeFork_, 0));
-      pme_->guarded_spread(nonbonded_->cells(), box_, pmeStream_, rebuildFlag, false);
-      nonbonded_->update_order(pos_.data(), false, stream_, false, vel_.data(), driftDt);
-      CUDA_CHECK(cudaEventRecord(pmeFork_, stream_));
-      cudaStream_t late = guarded == 2 ? lateMeshStream_ : pmeStream_;
-      if (guarded == 2) CUDA_CHECK(cudaStreamWaitEvent(late, gridZeroJoin_, 0));
-      CUDA_CHECK(cudaStreamWaitEvent(late, pmeFork_, 0));
-      pme_->guarded_spread(nonbonded_->cells(), box_, late, rebuildFlag, true);
-      if (guarded == 2) {
-        CUDA_CHECK(cudaEventRecord(lateMeshJoin_, late));
-        CUDA_CHECK(cudaStreamWaitEvent(pmeStream_, lateMeshJoin_, 0));
-      }
-    } else {
-      nonbonded_->update(pos_.data(), wrapStep, stream_, false, true, vel_.data(), driftDt);
-    }
-    // 3. forces (the pieces; the kick sums them); the pair list is (re)built in there
-    ForceParts fp = compute_forces(energyStep, false, true, active);
-    // 4. second half kick (Langevin or plain) + force sum, constrain observed velocities
-    if (integrator_->middle()) integrator_->middle_finish(fp, stream_);
-    else integrator_->kick(vel_.data(), fp, stream_);
-    // A final velocity projection is an impulse along the current constraint gradients.
-    // The next position projection uses these as its old gradients and absorbs the impulse
-    // exactly.  Only materialize tangent full-time velocities when they are observed.
-    if (constraints_ && exactVel) constraints_->velocities(pos_.data(), vel_.data(), stream_);
-    // 5. Remove the translational velocity only when reporting/writing the physical state.
-    if (exactVel) integrator_->remove_com_motion(vel_.data(), stream_);
-  };
-  cudaGraphExec_t graph1 = nullptr, graphBatch = nullptr;  // one step; `batch` steps
-  const bool useGraphs = std::getenv("ACEMD_NO_GRAPHS") == nullptr;
+      !gb_ && !restraints_ && !nRepulsions_ && biasHooks_.empty() && !forceExt_.size() &&
+      !vsiteAtom_.size() && !top_.charmm && !resumedFromCheckpoint_;
+  useGraphs_ = std::getenv("ACEMD_NO_GRAPHS") == nullptr;
   const char* batchOpt = std::getenv("ACEMD_GRAPH_BATCH");
-  const int batch = batchOpt ? std::atoi(batchOpt) : (esp_.bcc ? 16 : 1);
-  if (batch < 1 || batch > 32) fail("ACEMD_GRAPH_BATCH must be 1..32");
-  const long period = cfg_.trajectoryperiod;  // energies, trajectories and restart.chk
-  const auto available = [&](long step) {
-    long n = cfg_.run - step; // last step's observable state must be materialized
-    const auto until = [&](long f) { return (f-(step%f))%f; };
-    n = std::min({n,until(period),until(kCoordWrapFreq)});
-    if (cfg_.barostat) n = std::min(n,until(kBarostatFreq));
+  batch_ = batchOpt ? std::atoi(batchOpt) : (esp_.bcc ? 16 : 1);
+  if (batch_ < 1 || batch_ > 32) fail("ACEMD_GRAPH_BATCH must be 1..32");
+  const char* depthOpt = std::getenv("ACEMD_GRAPH_DEPTH");
+  graphDepth_ = depthOpt ? std::atoi(depthOpt) : 2;
+  depthEvents_.resize(std::max(graphDepth_, 0));
+  for (auto& ev : depthEvents_) CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+  launchCount_ = 0;
+  debugSync_ = std::getenv("ACEMD_DEBUG_SYNC") != nullptr;
+  debugMode_ = debugSync_ ? std::getenv("ACEMD_DEBUG_SYNC")[0] : 0;
+  const char* schedule = std::getenv("ACEMD_GRAPH_SCHEDULE");
+  const bool useNodePriorities = schedule ? std::atoi(schedule) != 0 : esp_.bcc;
+  graphFlags_ = useNodePriorities ? cudaGraphInstantiateFlagUseNodePriority : 0;
+  runInitialized_ = true;
+}
+
+void Simulation::run_step_body(long step, bool energyStep, bool wrapStep, bool exactVel) {
+  (void)step;
+  int* const rebuildFlag = nonbonded_->rebuild_flag();
+  int active = energyStep ? 0 : eligible_;
+  const bool earlySpread = guardedEligible_ && (active & 1) && !wrapStep && !exactVel;
+  if (earlySpread) active |= 8;
+  if (active & 1) {
+    CUDA_CHECK(cudaEventRecord(pmeFork_, stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(pmeStream_, pmeFork_, 0));
+    pme_->clear_grid(pmeStream_);
+    if (earlySpread && guarded_ == 2) CUDA_CHECK(cudaEventRecord(gridZeroJoin_, pmeStream_));
+  }
+  if (active & 2) {
+    CUDA_CHECK(cudaEventRecord(bondFork_, stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(bondStream_, bondFork_, 0));
+    forceNb_.zero(bondStream_);
+    CUDA_CHECK(cudaEventRecord(nbZeroJoin_, bondStream_));
+  }
+  if (constraints_ && (pos_lo() || !std::getenv("ACEMD_UNFUSED_DRIFT"))) {
+    constraints_->kick_drift(pos_.data(), pos_lo(), vel_.data(), force_.data(), integrator_->step_data(), stream_,
+                             rebuildFlag, integrator_->middle_params(), specializeMiddle_);
+  } else {
+    integrator_->kick_drift(pos_.data(), posOld_.data(), vel_.data(), force_.data(), stream_, rebuildFlag, pos_lo());
+    if (constraints_) constraints_->positions(pos_.data(), posOld_.data(), vel_.data(), stream_);
+  }
+  update_vsites(stream_);
+  if (disp_ && !energyStep) { launch_dispersion(false); dispLaunched_ = true; }
+  if (wrapStep) wrap_coordinates();
+  if (active & 4) {
+    CUDA_CHECK(cudaEventRecord(bondFork_, stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(bondStream_, bondFork_, 0));
+    bonded_->compute(pos_.data(), box_, energy_.data(), false, bondStream_,
+                     bonded_->fuses_corrections() ? nonbonded_->sparse_correction_view() : BccCorrectionsView{});
+    launch_restraints(false, bondStream_);
+    CUDA_CHECK(cudaEventRecord(bondJoin_, bondStream_));
+  }
+  const float driftDt = float(cfg_.timestep / kAkmaFs);
+  if (earlySpread) {
+    nonbonded_->update_displacement(pos_.data(), false, stream_, true);
+    CUDA_CHECK(cudaEventRecord(pmeFork_, stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(pmeStream_, pmeFork_, 0));
+    pme_->guarded_spread(nonbonded_->cells(), box_, pmeStream_, rebuildFlag, false);
+    nonbonded_->update_order(pos_.data(), false, stream_, false, vel_.data(), driftDt);
+    CUDA_CHECK(cudaEventRecord(pmeFork_, stream_));
+    cudaStream_t late = guarded_ == 2 ? lateMeshStream_ : pmeStream_;
+    if (guarded_ == 2) CUDA_CHECK(cudaStreamWaitEvent(late, gridZeroJoin_, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(late, pmeFork_, 0));
+    pme_->guarded_spread(nonbonded_->cells(), box_, late, rebuildFlag, true);
+    if (guarded_ == 2) {
+      CUDA_CHECK(cudaEventRecord(lateMeshJoin_, late));
+      CUDA_CHECK(cudaStreamWaitEvent(pmeStream_, lateMeshJoin_, 0));
+    }
+  } else {
+    nonbonded_->update(pos_.data(), wrapStep, stream_, false, true, vel_.data(), driftDt);
+  }
+  ForceParts fp = compute_forces(energyStep, false, true, active);
+  if (integrator_->middle()) integrator_->middle_finish(fp, stream_);
+  else integrator_->kick(vel_.data(), fp, stream_);
+  if (constraints_ && exactVel) constraints_->velocities(pos_.data(), vel_.data(), stream_);
+  if (exactVel) integrator_->remove_com_motion(vel_.data(), stream_);
+}
+
+void Simulation::step(long nSteps) {
+  ensure_run_initialized();
+  if (nSteps <= 0) return;
+  const long target = currentStep_ + nSteps;
+  const long period = cfg_.trajectoryperiod;
+  const auto available = [&](long st) {
+    long n = target - st;
+    const auto until = [&](long f) { return (f - (st % f)) % f; };
+    n = std::min({n, until(period), until(kCoordWrapFreq)});
+    if (cfg_.barostat) n = std::min(n, until(kBarostatFreq));
     for (const auto& bh : biasHooks_)
       if (bh.onStep && bh.stepPeriod > 0) n = std::min(n, until(bh.stepPeriod));
     return n;
   };
-  // Captured graphs hold the box and object pointers: drop them after a box change
-  // (re-captured and updated in place when next used; re-instantiated only if the update is refused)
-  char graph1Stale = 0, graphBatchStale = 0;
-  auto drop_graphs = [&]() { graph1Stale = graphBatchStale = 1; };
-  // At most two graph launches in flight: with three or more queued launches of the same executable, runs crashed
-  // intermittently with cudaErrorIllegalAddress (more often with other processes on the GPU); a stream sync after
-  // every launch or a depth of 2 never did, and depth 2 costs nothing measurable. ACEMD_GRAPH_DEPTH=0: unbounded.
-  const char* depthOpt = std::getenv("ACEMD_GRAPH_DEPTH");
-  const int graphDepth = depthOpt ? std::atoi(depthOpt) : 2;
-  std::vector<cudaEvent_t> depthEvents(std::max(graphDepth, 0));
-  for (auto& ev : depthEvents) CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-  unsigned long long launchCount = 0;
-  const bool debugSync = std::getenv("ACEMD_DEBUG_SYNC") != nullptr;  // sync + scan state after every launch
-  const char debugMode = debugSync ? std::getenv("ACEMD_DEBUG_SYNC")[0] : 0;  // 'e': device sync after eager steps only
-  const char* schedule = std::getenv("ACEMD_GRAPH_SCHEDULE");
-  const bool useNodePriorities = schedule ? std::atoi(schedule) != 0 : esp_.bcc;
-  const unsigned long long graphFlags = useNodePriorities ? cudaGraphInstantiateFlagUseNodePriority : 0;
 
-  for (long step = start + 1; step <= cfg_.run; ++step) {
+  for (long step = currentStep_ + 1; step <= target; ++step) {
     bool wrapStep = step % kCoordWrapFreq == 0;
-    bool energyStep = step % period == 0 || step == cfg_.run;
+    bool energyStep = step % period == 0 || step == target;
     const bool baroStep = cfg_.barostat && step % kBarostatFreq == 0;
     bool biasStep = false;
     for (const auto& bh : biasHooks_)
-      if (bh.onStep && (step == cfg_.run || (bh.stepPeriod > 0 && step % bh.stepPeriod == 0))) {
+      if (bh.onStep && (step == target || (bh.stepPeriod > 0 && step % bh.stepPeriod == 0))) {
         biasStep = true;
         break;
       }
-    // velocities used after this step (energies, trajectory, restart): remove the COM motion now
     const bool exactVel = energyStep;
-    if (useGraphs && !wrapStep && !exactVel && !baroStep && !biasStep) {
-      const bool grouped=batch>1 && useGraphs && available(step)>=batch;
-      const int nSteps=grouped?batch:1;
-      cudaGraphExec_t& g=grouped?graphBatch:graph1;
-      char& stale=grouped?graphBatchStale:graph1Stale;
+    if (useGraphs_ && !wrapStep && !exactVel && !baroStep && !biasStep) {
+      const bool grouped = batch_ > 1 && useGraphs_ && available(step) >= batch_;
+      const int nStepsGraph = grouped ? batch_ : 1;
+      cudaGraphExec_t& g = grouped ? graphBatch_ : graph1_;
+      char& stale = grouped ? graphBatchStale_ : graph1Stale_;
       if (!g || stale) {
         cudaGraph_t graph;
         CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
-        for (int k=0;k<nSteps;++k) stepBody(step+k, false, false, false);
+        for (int k = 0; k < nStepsGraph; ++k) run_step_body(step + k, false, false, false);
         CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
         if (g) {
           cudaGraphExecUpdateResultInfo info;
@@ -1958,36 +2017,33 @@ void Simulation::run() {
             g = nullptr;
           }
         }
-        // BCC's wider FFT blocks would otherwise wait for several direct-space
-        // CTA waves despite being on the high-priority reciprocal stream.
-        if (!g) CUDA_CHECK(cudaGraphInstantiate(&g, graph, graphFlags));
+        if (!g) CUDA_CHECK(cudaGraphInstantiate(&g, graph, graphFlags_));
         CUDA_CHECK(cudaGraphDestroy(graph));
         stale = 0;
       }
-      if (graphDepth > 0) {  // bound how far the host runs ahead of the GPU
-        cudaEvent_t& ev = depthEvents[launchCount % graphDepth];
-        if (launchCount >= (unsigned long long)graphDepth) CUDA_CHECK(cudaEventSynchronize(ev));
+      if (graphDepth_ > 0) {
+        cudaEvent_t& ev = depthEvents_[launchCount_ % graphDepth_];
+        if (launchCount_ >= (unsigned long long)graphDepth_) CUDA_CHECK(cudaEventSynchronize(ev));
         CUDA_CHECK(cudaGraphLaunch(g, stream_));
         CUDA_CHECK(cudaEventRecord(ev, stream_));
-        ++launchCount;
+        ++launchCount_;
       } else {
         CUDA_CHECK(cudaGraphLaunch(g, stream_));
       }
-      if (debugSync && debugMode == 'g') CUDA_CHECK(cudaStreamSynchronize(stream_));
-      else if (debugSync && debugMode != 'e') debug_check(step + nSteps - 1, "graph");
-      // No observation or periodic wrap lies inside this verified span.
-      if (grouped) { step += nSteps-1; continue; }
+      if (debugSync_ && debugMode_ == 'g') CUDA_CHECK(cudaStreamSynchronize(stream_));
+      else if (debugSync_ && debugMode_ != 'e') debug_check(step + nStepsGraph - 1, "graph");
+      if (grouped) { step += nStepsGraph - 1; continue; }
     } else {
-      stepBody(step, energyStep || baroStep || biasStep, wrapStep, exactVel);
-      if (debugSync && debugMode == 'e') CUDA_CHECK(cudaDeviceSynchronize());
-      else if (debugSync) debug_check(step, "eager");
+      run_step_body(step, energyStep || baroStep || biasStep, wrapStep, exactVel);
+      if (debugSync_ && debugMode_ == 'e') CUDA_CHECK(cudaDeviceSynchronize());
+      else if (debugSync_) debug_check(step, "eager");
     }
 
     if (biasStep) {
-      bool dropGraphs = false, recomputeForces = false;
-      invoke_bias_step_hooks(step, ACEMD5_BIAS_PHASE_MD, dropGraphs, recomputeForces);
-      if (dropGraphs) drop_graphs();
-      if (recomputeForces) {
+      bool dropGraphsFlag = false, recomputeForcesFlag = false;
+      invoke_bias_step_hooks(step, target, ACEMD5_BIAS_PHASE_MD, dropGraphsFlag, recomputeForcesFlag);
+      if (dropGraphsFlag) drop_graphs();
+      if (recomputeForcesFlag) {
         biasPhase_ = ACEMD5_BIAS_PHASE_RECOMPUTE;
         compute_forces(energyStep || baroStep, true);
         biasPhase_ = ACEMD5_BIAS_PHASE_MD;
@@ -2007,17 +2063,34 @@ void Simulation::run() {
     }
     if (baroStep && barostat_move(step, download_energies().potential())) {
       drop_graphs();
-      guardedEligible = guardedStreams && pme_->supports_guarded_spread(nonbonded_->cells(), box_);
+      guardedEligible_ = guardedStreams_ && pme_->supports_guarded_spread(nonbonded_->cells(), box_);
     }
   }
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  currentStep_ = target;
+}
+
+void Simulation::run() {
+  if (cfg_.minimize > 0) {
+    minimize(cfg_.minimize);
+    write_namdbin(out("minimized.coor"), download_positions(true));
+  }
+  const long start = startStep_;
+  if (cfg_.run <= start && !(cfg_.stepzero && start == 0)) {
+    write_restart(start);
+    currentStep_ = start;
+    return;
+  }
+  log_printf("# Running steps %ld to %ld; log, trajectory and restart.chk every %ld steps\n",
+             start + 1, cfg_.run, cfg_.trajectoryperiod);
+  using clock = std::chrono::steady_clock;
+  ensure_run_initialized();
+  auto t0 = clock::now();
+  if (cfg_.run > currentStep_) step(cfg_.run - currentStep_);
+  double total = std::chrono::duration<double>(clock::now() - t0).count();
   if (cfg_.barostat)
     log_printf("# Barostat: %ld of %ld moves accepted; box %.4f x %.4f x %.4f A\n", baroTotalAccepted_,
                 baroTotalAttempts_, boxDims_[0], boxDims_[1], boxDims_[2]);
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
-  double total = std::chrono::duration<double>(clock::now() - t0).count();
-  for (auto g : {graph1, graphBatch})
-    if (g) cudaGraphExecDestroy(g);
-  for (auto ev : depthEvents) cudaEventDestroy(ev);
   nonbonded_->check(stream_);
   const long ran = cfg_.run - start;
   if (ran > 0) {

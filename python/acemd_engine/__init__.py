@@ -90,6 +90,10 @@ def _library():
     lib.acemd5_clear_bias_hooks.argtypes = [vp]
     lib.acemd5_initialize.argtypes = [vp]
     lib.acemd5_run.argtypes = [vp]
+    lib.acemd5_step.argtypes = [vp, ctypes.c_int64]
+    lib.acemd5_set_state.argtypes = [vp, dp, dp, dp, dp]
+    lib.acemd5_potential_energy.argtypes = [vp, dp]
+    lib.acemd5_recompute_forces.argtypes = [vp, ctypes.c_int]
     lib.acemd5_natoms.argtypes = [vp]
     lib.acemd5_get_state.argtypes = [vp, dp, dp, dp, dp, i64p]
     lib.acemd5_get_forces.argtypes = [vp, dp]
@@ -156,6 +160,35 @@ class Engine:
 
     def run(self):
         self._check(self._lib.acemd5_run(self._h))
+
+    def step(self, steps):
+        """Advance an initialized simulation by `steps` MD steps, reusing CUDA graphs across calls."""
+        self._check(self._lib.acemd5_step(self._h, ctypes.c_int64(int(steps))))
+
+    def set_state(self, positions=None, velocities=None, box=None, tilt=None):
+        """Replace unwrapped positions (n x 3, A), velocities (n x 3, A/AKMA), and/or box/tilt (3, A)."""
+        dp = lambda x: x.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        p_arr = None if positions is None else np.ascontiguousarray(positions, dtype=np.float64)
+        v_arr = None if velocities is None else np.ascontiguousarray(velocities, dtype=np.float64)
+        b_arr = None if box is None else np.ascontiguousarray(box, dtype=np.float64)
+        t_arr = None if tilt is None else np.ascontiguousarray(tilt, dtype=np.float64)
+        self._check(self._lib.acemd5_set_state(
+            self._h,
+            dp(p_arr) if p_arr is not None else None,
+            dp(v_arr) if v_arr is not None else None,
+            dp(b_arr) if b_arr is not None else None,
+            dp(t_arr) if t_arr is not None else None,
+        ))
+
+    def potential_energy(self):
+        """Evaluate and return total potential energy (kcal/mol) including all attached bias hooks."""
+        val = ctypes.c_double(0.0)
+        self._check(self._lib.acemd5_potential_energy(self._h, ctypes.byref(val)))
+        return float(val.value)
+
+    def recompute_forces(self, drop_graphs=False):
+        """Recompute forces (and optionally invalidate captured CUDA graphs) after an external bias or state update."""
+        self._check(self._lib.acemd5_recompute_forces(self._h, ctypes.c_int(1 if drop_graphs else 0)))
 
     def state(self):
         """Positions (A, unwrapped), velocities (A/AKMA), box diagonal and tilt (A), step."""

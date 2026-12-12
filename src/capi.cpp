@@ -127,6 +127,37 @@ int acemd5_run(acemd5_engine* h) {
   });
 }
 
+int acemd5_step(acemd5_engine* h, int64_t steps) {
+  return guarded(h, [&] {
+    if (!h->sim) acemd::fail("step: not initialized");
+    if (steps < 0) acemd::fail("step: steps must be >= 0");
+    h->sim->step((long)steps);
+  });
+}
+
+int acemd5_set_state(acemd5_engine* h, const double* positions, const double* velocities,
+                     const double* box, const double* tilt) {
+  return guarded(h, [&] {
+    if (!h->sim) acemd::fail("set_state: not initialized");
+    h->sim->set_state(positions, velocities, box, tilt);
+  });
+}
+
+int acemd5_potential_energy(acemd5_engine* h, double* energy_kcal) {
+  return guarded(h, [&] {
+    if (!h->sim) acemd::fail("potential_energy: not initialized");
+    if (!energy_kcal) acemd::fail("potential_energy: null output pointer");
+    *energy_kcal = h->sim->potential_energy();
+  });
+}
+
+int acemd5_recompute_forces(acemd5_engine* h, int drop_graphs) {
+  return guarded(h, [&] {
+    if (!h->sim) acemd::fail("recompute_forces: not initialized");
+    h->sim->recompute_forces(drop_graphs != 0);
+  });
+}
+
 int acemd5_natoms(acemd5_engine* h) {
   int n = -1;
   if (guarded(h, [&] {

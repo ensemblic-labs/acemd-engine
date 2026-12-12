@@ -51,7 +51,12 @@ class Simulation {
   Simulation(const Simulation&) = delete;
   Simulation& operator=(const Simulation&) = delete;
   void run();  // minimisation and MD as configured, with all outputs
-  // State (after run(): the final state, as written to output.coor/.vel/.xsc)
+  void step(long nSteps);  // advance initialized simulation by nSteps (reuses CUDA graphs across calls)
+  void set_state(const double* positions_A, const double* velocities_akma,
+                 const double* box_A, const double* tilt_A);
+  double potential_energy();  // total potential energy (kcal/mol) including all bias hooks
+  void recompute_forces(bool dropGraphs = false);
+  // State (after run()/step(): current state, as written to output.coor/.vel/.xsc)
   int natoms() const { return n_; }
   long step() const { return currentStep_; }
   std::vector<Vec3> positions() { return download_positions(true); }  // A, unwrapped
@@ -88,7 +93,10 @@ class Simulation {
   std::vector<Vec3> download_velocities();
   std::vector<Vec3> download_forces();
   acemd5_bias_context make_bias_context(size_t hookIdx, bool withEnergy, int phase, cudaStream_t s);
-  void invoke_bias_step_hooks(long step, int phase, bool& dropGraphs, bool& recomputeForces);
+  void invoke_bias_step_hooks(long step, long targetStep, int phase, bool& dropGraphs, bool& recomputeForces);
+  void ensure_run_initialized();
+  void run_step_body(long step, bool energyStep, bool wrapStep, bool exactVel);
+  void drop_graphs() { graph1Stale_ = graphBatchStale_ = 1; }
 
   Config cfg_;
   Topology top_;
@@ -175,6 +183,23 @@ class Simulation {
   std::FILE* csv_ = nullptr;
   bool logHeaderDone_ = false;
   long currentStep_ = 0;
+  std::vector<float> invMass_;
+  bool runInitialized_ = false;
+  int eligible_ = 0;
+  int guarded_ = 1;
+  bool guardedEligible_ = false;
+  bool guardedStreams_ = false;
+  bool specializeMiddle_ = false;
+  bool useGraphs_ = true;
+  int batch_ = 1;
+  int graphDepth_ = 2;
+  unsigned long long graphFlags_ = 0;
+  bool debugSync_ = false;
+  char debugMode_ = 0;
+  cudaGraphExec_t graph1_ = nullptr, graphBatch_ = nullptr;
+  char graph1Stale_ = 0, graphBatchStale_ = 0;
+  std::vector<cudaEvent_t> depthEvents_;
+  unsigned long long launchCount_ = 0;
   std::string out(const std::string& path) const;  // output path in cfg_.outputDir
   double wallStart_ = 0, wallLast_ = 0;
   long stepStartTiming_ = 0, stepLast_ = 0;

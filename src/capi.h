@@ -68,6 +68,11 @@ int acemd5_add_bias_hook(acemd5_engine* h, const char* name, acemd5_bias_compute
 int acemd5_clear_bias_hooks(acemd5_engine* h);
 int acemd5_initialize(acemd5_engine* h);
 int acemd5_run(acemd5_engine* h);
+int acemd5_step(acemd5_engine* h, int64_t steps);
+int acemd5_set_state(acemd5_engine* h, const double* positions, const double* velocities,
+                     const double* box, const double* tilt);
+int acemd5_potential_energy(acemd5_engine* h, double* energy_kcal);
+int acemd5_recompute_forces(acemd5_engine* h, int drop_graphs);
 int acemd5_natoms(acemd5_engine* h);
 int acemd5_get_state(acemd5_engine* h, double* positions, double* velocities, double* box, double* tilt, int64_t* step);
 int acemd5_get_forces(acemd5_engine* h, double* forces);

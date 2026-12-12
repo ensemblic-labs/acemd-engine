@@ -87,6 +87,7 @@ def _library():
     lib.acemd5_set_string.argtypes = [vp, cp, cp]
     lib.acemd5_bias_api_version.restype = ctypes.c_int
     lib.acemd5_add_bias_hook.argtypes = [vp, cp, vp, vp, ctypes.c_int64, vp]
+    lib.acemd5_add_bias_hook_ex.argtypes = [vp, cp, vp, vp, ctypes.c_int64, ctypes.c_uint, vp]
     lib.acemd5_clear_bias_hooks.argtypes = [vp]
     lib.acemd5_initialize.argtypes = [vp]
     lib.acemd5_run.argtypes = [vp]
@@ -141,16 +142,26 @@ class Engine:
             shape = (ctypes.c_uint64 * max(a.ndim, 1))(*a.shape)
             self._check(self._lib.acemd5_set_array(self._h, key, kind, a.ndim, shape, a.ctypes.data_as(ctypes.c_void_p)))
 
-    def add_bias_hook(self, name, compute_fn, step_fn=None, step_period=0, user_data=None):
+    def add_bias_hook(self, name, compute_fn, step_fn=None, step_period=0, user_data=None, flags=0):
         """Register a C/CUDA GPU bias hook (ctypes function pointers / integer addresses) before initialize()."""
         c_name = name.encode("utf-8") if name else None
-        self._check(self._lib.acemd5_add_bias_hook(
-            self._h, c_name,
-            ctypes.c_void_p(compute_fn or 0),
-            ctypes.c_void_p(step_fn or 0),
-            ctypes.c_int64(int(step_period)),
-            ctypes.c_void_p(user_data or 0),
-        ))
+        if flags:
+            self._check(self._lib.acemd5_add_bias_hook_ex(
+                self._h, c_name,
+                ctypes.c_void_p(compute_fn or 0),
+                ctypes.c_void_p(step_fn or 0),
+                ctypes.c_int64(int(step_period)),
+                ctypes.c_uint(int(flags)),
+                ctypes.c_void_p(user_data or 0),
+            ))
+        else:
+            self._check(self._lib.acemd5_add_bias_hook(
+                self._h, c_name,
+                ctypes.c_void_p(compute_fn or 0),
+                ctypes.c_void_p(step_fn or 0),
+                ctypes.c_int64(int(step_period)),
+                ctypes.c_void_p(user_data or 0),
+            ))
 
     def clear_bias_hooks(self):
         self._check(self._lib.acemd5_clear_bias_hooks(self._h))

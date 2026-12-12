@@ -127,7 +127,9 @@ struct ForceParts {
   const int* nbSlot;  // original atom -> current cell slot
   int nbStride;      // plane spacing in the cell-indexed direct force buffer
   const float3* disp = nullptr;  // LJ-PME reciprocal dispersion force (three planes of n), or null
-  const float3* ext = nullptr;   // external forces (restraints, three planes of n), or null
+  const float3* ext = nullptr;   // physical external forces (restraints, GB, repulsions, vsites), or null
+  const float3* bias = nullptr;  // external GPU bias hooks (not scaled by physScale), or null
+  const float* physScale = nullptr;  // device scalar multiplier for physical forces (e.g. multithermal), or null
 };
 
 #ifdef __CUDACC__
@@ -166,6 +168,11 @@ __device__ __forceinline__ float3 sum_force(const ForceParts& fp, int a) {
   if (fp.pme) { t = soa_load(fp.pme,fp.n,a); s.x += t.x; s.y += t.y; s.z += t.z; }
   if (fp.disp) { t = soa_load(fp.disp,fp.n,a); s.x += t.x; s.y += t.y; s.z += t.z; }
   if (fp.ext) { t = soa_load(fp.ext,fp.n,a); s.x += t.x; s.y += t.y; s.z += t.z; }
+  if (fp.physScale) {
+    const float sc = *fp.physScale;
+    s.x *= sc; s.y *= sc; s.z *= sc;
+  }
+  if (fp.bias) { t = soa_load(fp.bias,fp.n,a); s.x += t.x; s.y += t.y; s.z += t.z; }
   fp.total[a] = make_float4(s.x, s.y, s.z, 0.0f);
   return s;
 }

@@ -26,6 +26,7 @@ struct BiasHook {
   acemd5_bias_compute_fn compute = nullptr;
   acemd5_bias_step_fn onStep = nullptr;
   int64_t stepPeriod = 0;
+  unsigned int flags = 0;
   void* userData = nullptr;
 };
 
@@ -93,6 +94,7 @@ class Simulation {
   std::vector<Vec3> download_velocities();
   std::vector<Vec3> download_forces();
   acemd5_bias_context make_bias_context(size_t hookIdx, bool withEnergy, int phase, cudaStream_t s);
+  double phys_constant_energy() const;
   void invoke_bias_step_hooks(long step, long targetStep, int phase, bool& dropGraphs, bool& recomputeForces);
   void ensure_run_initialized();
   void run_step_body(long step, bool energyStep, bool wrapStep, bool exactVel);
@@ -154,7 +156,12 @@ class Simulation {
   int nRestraints_ = 0, nRepulsions_ = 0;  // as in the input (energy columns)
   std::vector<BiasHook> biasHooks_;
   int biasPhase_ = ACEMD5_BIAS_PHASE_MD;
+  bool hasPostForceBias_ = false;
+  bool hasEnergyBias_ = false;
+  bool hasForceScaleBias_ = false;
   DeviceBuffer<float3> forceExt_;
+  DeviceBuffer<float3> forceBias_;
+  DeviceBuffer<float> physForceScale_;
   DeviceBuffer<int4> images_;   // periodic images removed by wrapping: unwrapped = pos + images * L
   NonbondedParams np_{};
   std::vector<int> rigidBody_;

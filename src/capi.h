@@ -35,6 +35,10 @@ typedef void (*acemd5_log_callback)(const char* line);
 #define ACEMD5_BIAS_STEP_DROP_GRAPHS      1
 #define ACEMD5_BIAS_STEP_RECOMPUTE_FORCES 2
 
+#define ACEMD5_BIAS_FLAG_POST_FORCE   1u
+#define ACEMD5_BIAS_FLAG_NEEDS_ENERGY 2u
+#define ACEMD5_BIAS_FLAG_SCALES_FORCE 4u
+
 typedef struct acemd5_bias_context {
   const void* pos;                     /* const float4* [natoms], wrapped A (hi word in mixed precision) */
   const void* pos_lo;                  /* const float4* [natoms] or NULL (single precision) */
@@ -51,6 +55,11 @@ typedef struct acemd5_bias_context {
   long long step_offset;               /* subtract from *step_ptr (clamped >= 0) */
   double timestep_fs;
   void* stream;                        /* cudaStream_t */
+  /* Added in bias API v2 (for post-force / energy-scaling hooks such as OPES_EXPANDED): */
+  const double* phys_energy_terms;     /* device double[num_phys_energy_terms], kcal/mol */
+  int num_phys_energy_terms;           /* number of physical energy slots in phys_energy_terms */
+  double phys_energy_const;            /* constant energy (PME/disp self + dispersion corr), kcal/mol */
+  float* phys_force_scale;             /* device float* (1 element, initialized to 1.0f), or NULL */
 } acemd5_bias_context;
 
 typedef void (*acemd5_bias_compute_fn)(const acemd5_bias_context* ctx, void* user_data);
@@ -65,6 +74,8 @@ int acemd5_set_array(acemd5_engine* h, const char* name, char type, int rank, co
 int acemd5_set_string(acemd5_engine* h, const char* name, const char* value);
 int acemd5_add_bias_hook(acemd5_engine* h, const char* name, acemd5_bias_compute_fn compute_fn,
                          acemd5_bias_step_fn step_fn, int64_t step_period, void* user_data);
+int acemd5_add_bias_hook_ex(acemd5_engine* h, const char* name, acemd5_bias_compute_fn compute_fn,
+                            acemd5_bias_step_fn step_fn, int64_t step_period, unsigned int flags, void* user_data);
 int acemd5_clear_bias_hooks(acemd5_engine* h);
 int acemd5_initialize(acemd5_engine* h);
 int acemd5_run(acemd5_engine* h);

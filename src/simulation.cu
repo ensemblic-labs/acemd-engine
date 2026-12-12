@@ -174,6 +174,10 @@ __global__ void vsite_zero_total_kernel(int n, const int* __restrict__ site, flo
   if (i < n) total[site[i]] = make_float4(0.f, 0.f, 0.f, 0.f);
 }
 
+__global__ void set_float_kernel(float* dst, float val) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) *dst = val;
+}
+
 // ACEMD 4's intermolecularRepulsion: WCA between atoms of different molecules (bodies) in group 1 x group 2.
 // One thread per group-1 atom; a pair inside both groups is counted once.
 __global__ void repulsion_kernel(int n1, const int* __restrict__ g1, int n2, const int* __restrict__ g2,
@@ -620,9 +624,20 @@ Simulation::Simulation(const EngineInput& in, std::vector<BiasHook> biasHooks)
     repulsions_.push_back(std::move(rp));
   }
   if (!biasHooks_.empty()) {
-    if (!forceExt_.size()) { forceExt_.resize(n_); forceExt_.zero(stream_); }
-    for (const auto& bh : biasHooks_)
-      log_printf("# External GPU bias hook: \"%s\" (step_period=%lld)\n", bh.name.c_str(), (long long)bh.stepPeriod);
+    forceBias_.resize(n_);
+    forceBias_.zero(stream_);
+    for (const auto& bh : biasHooks_) {
+      if (bh.flags & ACEMD5_BIAS_FLAG_POST_FORCE) hasPostForceBias_ = true;
+      if (bh.flags & (ACEMD5_BIAS_FLAG_NEEDS_ENERGY | ACEMD5_BIAS_FLAG_SCALES_FORCE)) hasEnergyBias_ = true;
+      if (bh.flags & ACEMD5_BIAS_FLAG_SCALES_FORCE) hasForceScaleBias_ = true;
+      log_printf("# External GPU bias hook: \"%s\" (step_period=%lld, flags=0x%x)\n",
+                 bh.name.c_str(), (long long)bh.stepPeriod, bh.flags);
+    }
+    if (hasForceScaleBias_) {
+      physForceScale_.resize(1);
+      set_float_kernel<<<1, 1, 0, stream_>>>(physForceScale_.data(), 1.0f);
+      CUDA_CHECK_LAUNCH();
+    }
   }
   molRef_.upload(molecule_reference_atoms(top_), stream_);
 
@@ -914,7 +929,7 @@ Simulation::Simulation(const EngineInput& in, std::vector<BiasHook> biasHooks)
                   top_.vsites.empty() && !gb_ && !nRestraints_ && !nRepulsions_ && biasHooks_.empty();
   // Keep untested integration and nonbonded modes on their original force path.
   np.splitCorrections = !cfg_.deterministic && !cfg_.fastmode && !cfg_.barostat && !cfg_.ljpme &&
-                        !top_.charmm && !forceExt_.size() && !resumedFromCheckpoint_ && !nonperiodic_ &&
+                        !top_.charmm && !forceExt_.size() && biasHooks_.empty() && !resumedFromCheckpoint_ && !nonperiodic_ &&
                         !box_.tri && constraints_ &&
                         std::getenv("ACEMD_INLINE_CORRECTIONS") == nullptr;
   nonbonded_ = std::make_unique<Nonbonded>(top_, np, box_, rigidBody);
@@ -1072,7 +1087,8 @@ void Simulation::check_constraints() {
 // Force groups are computed into their own buffers and summed per atom.
 // PME runs on its own (higher-priority) stream, concurrently with the bonded and nonbonded terms.
 ForceParts Simulation::compute_forces(bool withEnergy, bool sum, bool buildPairs, int activeSchedule) {
-  if (withEnergy) energy_.zero(stream_);
+  const bool evalEnergy = withEnergy || hasEnergyBias_;
+  if (evalEnergy) energy_.zero(stream_);
   const bool runPme = pme_ != nullptr;
   if (runPme) {
     // PME on its own (high-priority) stream, concurrent with the bonded and direct-space kernels
@@ -1082,17 +1098,17 @@ ForceParts Simulation::compute_forces(bool withEnergy, bool sum, bool buildPairs
     } else {
       CUDA_CHECK(cudaEventRecord(pmeFork_, stream_));
       CUDA_CHECK(cudaStreamWaitEvent(pmeStream_, pmeFork_, 0));
-      pme_->compute(nonbonded_->cells(), box_, forcePme_.data(), true, energy_.data(), withEnergy, 1.0f, pmeStream_,
+      pme_->compute(nonbonded_->cells(), box_, forcePme_.data(), true, energy_.data(), evalEnergy, 1.0f, pmeStream_,
                     activeSchedule & 1);
     }
     CUDA_CHECK(cudaEventRecord(pmeJoin_, pmeStream_));
   }
-  if (disp_ && !dispLaunched_) launch_dispersion(withEnergy);  // unless stepBody started it after the drift
+  if (disp_ && !dispLaunched_) launch_dispersion(evalEnergy);  // unless stepBody started it after the drift
   dispLaunched_ = false;
   // On an ordinary MD step, sparse topology corrections can proceed concurrently with the
   // pair CTAs as soon as the cell order and zeroed direct-space force buffer are available.
   // Keep the original ordering/rounding for energies, minimization and deterministic runs.
-  const bool split = !withEnergy && nonbonded_->has_split_corrections();
+  const bool split = !evalEnergy && nonbonded_->has_split_corrections();
   const bool fusedCorr = split && bonded_->fuses_corrections();
   const bool separateCorr = split && !fusedCorr;
   if (separateCorr) {
@@ -1105,26 +1121,41 @@ ForceParts Simulation::compute_forces(bool withEnergy, bool sum, bool buildPairs
     CUDA_CHECK(cudaStreamWaitEvent(bondStream_, bondFork_, 0));
     if (separateCorr) nonbonded_->split_corrections(pos_.data(), forceNb_.data(), bondStream_);
     if (!(activeSchedule & 4)) {
-      bonded_->compute(pos_.data(), box_, energy_.data(), withEnergy, bondStream_,
+      bonded_->compute(pos_.data(), box_, energy_.data(), evalEnergy, bondStream_,
                        fusedCorr ? nonbonded_->sparse_correction_view() : BccCorrectionsView{});
-      launch_restraints(withEnergy, bondStream_);
+      launch_restraints(evalEnergy, bondStream_);
     }
     CUDA_CHECK(cudaEventRecord(bondJoin_, bondStream_));
   }
   if (!separateCorr && (activeSchedule & 2)) CUDA_CHECK(cudaStreamWaitEvent(stream_, nbZeroJoin_, 0));
-  nonbonded_->compute(pos_.data(), forceNb_.data(), energy_.data(), withEnergy, stream_, buildPairs,
+  nonbonded_->compute(pos_.data(), forceNb_.data(), energy_.data(), evalEnergy, stream_, buildPairs,
                       (activeSchedule & 2) || separateCorr, split);
   if (runPme) CUDA_CHECK(cudaStreamWaitEvent(stream_, pmeJoin_, 0));
   CUDA_CHECK(cudaStreamWaitEvent(stream_, bondJoin_, 0));
   if (disp_) CUDA_CHECK(cudaStreamWaitEvent(stream_, dispJoin_, 0));
+  if (hasForceScaleBias_) {
+    set_float_kernel<<<1, 1, 0, stream_>>>(physForceScale_.data(), 1.0f);
+    CUDA_CHECK_LAUNCH();
+  }
+  if (hasPostForceBias_) {
+    for (size_t h = 0; h < biasHooks_.size(); ++h) {
+      if (!(biasHooks_[h].flags & ACEMD5_BIAS_FLAG_POST_FORCE) || !biasHooks_[h].compute) continue;
+      acemd5_bias_context ctx = make_bias_context(h, evalEnergy, biasPhase_, stream_);
+      biasHooks_[h].compute(&ctx, biasHooks_[h].userData);
+    }
+  }
   ForceParts fp = bonded_->force_parts(forceNb_.data(), runPme ? forcePme_.data() : nullptr,
                                        force_.data(), nonbonded_->force_slots(), nonbonded_->force_stride(), fusedCorr);
   fp.disp = disp_ ? forceDisp_.data() : nullptr;
   fp.ext = forceExt_.size() ? forceExt_.data() : nullptr;
+  fp.bias = forceBias_.size() ? forceBias_.data() : nullptr;
+  fp.physScale = hasForceScaleBias_ ? physForceScale_.data() : nullptr;
   if (vsiteAtom_.size()) {  // spread the sites' forces to their parents (all pieces are complete here)
     const int ns = (int)vsiteAtom_.size();
+    float* vsiteDst = hasForceScaleBias_ ? reinterpret_cast<float*>(forceBias_.data())
+                                         : reinterpret_cast<float*>(forceExt_.data());
     vsite_forces_kernel<<<blocks_for(ns, kThreads), kThreads, 0, stream_>>>(
-        ns, vsiteAtom_.data(), vsiteParent_.data(), vsiteWeight_.data(), fp, reinterpret_cast<float*>(forceExt_.data()), n_);
+        ns, vsiteAtom_.data(), vsiteParent_.data(), vsiteWeight_.data(), fp, vsiteDst, n_);
     CUDA_CHECK_LAUNCH();
   }
   if (sum) bonded_->sum_forces(fp, stream_);
@@ -1235,31 +1266,42 @@ void Simulation::update_vsites(cudaStream_t s) {
 }
 
 void Simulation::launch_restraints(bool withEnergy, cudaStream_t s) {
-  if (!forceExt_.size()) return;  // no restraints, intermolecular repulsion or virtual sites
-  // The external-force buffer is rebuilt every step: the restraints (which clear it first) or a clear, then the
-  // intermolecular repulsion adds to it; virtual sites add their spread forces after all terms (compute_forces).
-  if (restraints_) {
-    // k(step): the device step counter is (first step + 1) + step while the forces of `step` are computed
-    restraints_->compute(pos_.data(), images_.data(), box_, forceExt_.data(), energy_.data() + kNumEnergyTerms,
-                         withEnergy, integrator_->step_data(), integrator_->middle() ? 0 : 1, s);
-  } else {
-    CUDA_CHECK(cudaMemsetAsync(forceExt_.data(), 0, sizeof(float3) * n_, s));
+  if (forceExt_.size()) {
+    // The external-force buffer is rebuilt every step: the restraints (which clear it first) or a clear, then the
+    // intermolecular repulsion adds to it; virtual sites add their spread forces after all terms (compute_forces).
+    if (restraints_) {
+      // k(step): the device step counter is (first step + 1) + step while the forces of `step` are computed
+      restraints_->compute(pos_.data(), images_.data(), box_, forceExt_.data(), energy_.data() + kNumEnergyTerms,
+                           withEnergy, integrator_->step_data(), integrator_->middle() ? 0 : 1, s);
+    } else {
+      CUDA_CHECK(cudaMemsetAsync(forceExt_.data(), 0, sizeof(float3) * n_, s));
+    }
+    double* repEnergy = energy_.data() + kNumEnergyTerms + nRestraints_;
+    if (gb_) gb_->compute(pos_.data(), reinterpret_cast<float*>(forceExt_.data()), repEnergy + 1, withEnergy, s);
+    for (auto& rp : repulsions_) {
+      const float rc = std::pow(2.0f, 1.0f / 6.0f) * rp.sigma;
+      repulsion_kernel<<<blocks_for((long)rp.g1.size(), 128), 128, 0, s>>>(
+          (int)rp.g1.size(), rp.g1.data(), (int)rp.g2.size(), rp.g2.data(), rp.member.data(), rp.body.data(), pos_.data(),
+          box_, rp.sigma * rp.sigma, rp.epsilon, rc * rc, reinterpret_cast<float*>(forceExt_.data()), n_, repEnergy,
+          withEnergy);
+      CUDA_CHECK_LAUNCH();
+    }
   }
-  double* repEnergy = energy_.data() + kNumEnergyTerms + nRestraints_;
-  if (gb_) gb_->compute(pos_.data(), reinterpret_cast<float*>(forceExt_.data()), repEnergy + 1, withEnergy, s);
-  for (auto& rp : repulsions_) {
-    const float rc = std::pow(2.0f, 1.0f / 6.0f) * rp.sigma;
-    repulsion_kernel<<<blocks_for((long)rp.g1.size(), 128), 128, 0, s>>>(
-        (int)rp.g1.size(), rp.g1.data(), (int)rp.g2.size(), rp.g2.data(), rp.member.data(), rp.body.data(), pos_.data(),
-        box_, rp.sigma * rp.sigma, rp.epsilon, rc * rc, reinterpret_cast<float*>(forceExt_.data()), n_, repEnergy,
-        withEnergy);
-    CUDA_CHECK_LAUNCH();
+  if (forceBias_.size()) {
+    CUDA_CHECK(cudaMemsetAsync(forceBias_.data(), 0, sizeof(float3) * n_, s));
+    for (size_t h = 0; h < biasHooks_.size(); ++h) {
+      if ((biasHooks_[h].flags & ACEMD5_BIAS_FLAG_POST_FORCE) || !biasHooks_[h].compute) continue;
+      acemd5_bias_context ctx = make_bias_context(h, withEnergy, biasPhase_, s);
+      biasHooks_[h].compute(&ctx, biasHooks_[h].userData);
+    }
   }
-  for (size_t h = 0; h < biasHooks_.size(); ++h) {
-    if (!biasHooks_[h].compute) continue;
-    acemd5_bias_context ctx = make_bias_context(h, withEnergy, biasPhase_, s);
-    biasHooks_[h].compute(&ctx, biasHooks_[h].userData);
-  }
+}
+
+double Simulation::phys_constant_energy() const {
+  const double meshConst = disp_ ? disp_->constant_energy() : 0.0;
+  const double pmeConst = pme_ ? (pme_->constant_energy() + pme_->dispersion_constant_energy()) : 0.0;
+  const double dispCorr = dispersionCoefficient_ / (boxDims_[0] * boxDims_[1] * boxDims_[2]);
+  return pmeConst + meshConst + dispCorr;
 }
 
 acemd5_bias_context Simulation::make_bias_context(size_t hookIdx, bool withEnergy, int phase, cudaStream_t s) {
@@ -1270,7 +1312,7 @@ acemd5_bias_context Simulation::make_bias_context(size_t hookIdx, bool withEnerg
   for (int d = 0; d < 3; ++d) { ctx.box[d] = boxDims_[d]; ctx.box_tilt[d] = boxTilt_[d]; }
   ctx.natoms = n_;
   ctx.nonperiodic = nonperiodic_ ? 1 : 0;
-  ctx.force_ext = reinterpret_cast<float*>(forceExt_.data());
+  ctx.force_ext = reinterpret_cast<float*>(forceBias_.data());
   ctx.energy_out = energy_.data() + kNumEnergyTerms + nRestraints_ + 2 + hookIdx;
   ctx.with_energy = withEnergy ? 1 : 0;
   ctx.phase = phase;
@@ -1278,6 +1320,10 @@ acemd5_bias_context Simulation::make_bias_context(size_t hookIdx, bool withEnerg
   ctx.step_offset = (integrator_ && integrator_->middle()) ? -1 : 0;
   ctx.timestep_fs = cfg_.timestep;
   ctx.stream = s;
+  ctx.phys_energy_terms = energy_.data();
+  ctx.num_phys_energy_terms = kNumEnergyTerms + nRestraints_ + 2;
+  ctx.phys_energy_const = phys_constant_energy();
+  ctx.phys_force_scale = hasForceScaleBias_ ? physForceScale_.data() : nullptr;
   return ctx;
 }
 
@@ -1913,8 +1959,9 @@ void Simulation::ensure_run_initialized() {
 
 void Simulation::run_step_body(long step, bool energyStep, bool wrapStep, bool exactVel) {
   (void)step;
+  const bool needEnergy = energyStep || hasEnergyBias_;
   int* const rebuildFlag = nonbonded_->rebuild_flag();
-  int active = energyStep ? 0 : eligible_;
+  int active = needEnergy ? 0 : eligible_;
   const bool earlySpread = guardedEligible_ && (active & 1) && !wrapStep && !exactVel;
   if (earlySpread) active |= 8;
   if (active & 1) {
@@ -1937,7 +1984,7 @@ void Simulation::run_step_body(long step, bool energyStep, bool wrapStep, bool e
     if (constraints_) constraints_->positions(pos_.data(), posOld_.data(), vel_.data(), stream_);
   }
   update_vsites(stream_);
-  if (disp_ && !energyStep) { launch_dispersion(false); dispLaunched_ = true; }
+  if (disp_ && !needEnergy) { launch_dispersion(false); dispLaunched_ = true; }
   if (wrapStep) wrap_coordinates();
   if (active & 4) {
     CUDA_CHECK(cudaEventRecord(bondFork_, stream_));
@@ -1966,7 +2013,7 @@ void Simulation::run_step_body(long step, bool energyStep, bool wrapStep, bool e
   } else {
     nonbonded_->update(pos_.data(), wrapStep, stream_, false, true, vel_.data(), driftDt);
   }
-  ForceParts fp = compute_forces(energyStep, false, true, active);
+  ForceParts fp = compute_forces(needEnergy, false, true, active);
   if (integrator_->middle()) integrator_->middle_finish(fp, stream_);
   else integrator_->kick(vel_.data(), fp, stream_);
   if (constraints_ && exactVel) constraints_->velocities(pos_.data(), vel_.data(), stream_);

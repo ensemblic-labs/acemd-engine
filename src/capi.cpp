@@ -46,7 +46,7 @@ extern "C" {
 
 int acemd5_api_version(void) { return 1; }
 
-int acemd5_bias_api_version(void) { return 1; }
+int acemd5_bias_api_version(void) { return 2; }
 
 const char* acemd5_last_error(void) { return gError.c_str(); }
 
@@ -94,6 +94,11 @@ int acemd5_set_string(acemd5_engine* h, const char* name, const char* value) {
 
 int acemd5_add_bias_hook(acemd5_engine* h, const char* name, acemd5_bias_compute_fn compute_fn,
                          acemd5_bias_step_fn step_fn, int64_t step_period, void* user_data) {
+  return acemd5_add_bias_hook_ex(h, name, compute_fn, step_fn, step_period, 0u, user_data);
+}
+
+int acemd5_add_bias_hook_ex(acemd5_engine* h, const char* name, acemd5_bias_compute_fn compute_fn,
+                            acemd5_bias_step_fn step_fn, int64_t step_period, unsigned int flags, void* user_data) {
   return guarded(h, [&] {
     if (!compute_fn && !step_fn) acemd::fail("add_bias_hook: compute_fn and step_fn cannot both be null");
     if (step_period < 0) acemd::fail("add_bias_hook: step_period must be >= 0");
@@ -102,6 +107,7 @@ int acemd5_add_bias_hook(acemd5_engine* h, const char* name, acemd5_bias_compute
     hook.compute = compute_fn;
     hook.onStep = step_fn;
     hook.stepPeriod = step_period;
+    hook.flags = flags;
     hook.userData = user_data;
     h->biasHooks.push_back(std::move(hook));
   });

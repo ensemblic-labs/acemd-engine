@@ -85,10 +85,14 @@ def _library():
     lib.acemd5_create.argtypes, lib.acemd5_create.restype = [ctypes.c_int], vp
     lib.acemd5_set_array.argtypes = [vp, cp, ctypes.c_char, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), vp]
     lib.acemd5_set_string.argtypes = [vp, cp, cp]
+    lib.acemd5_bias_api_version.restype = ctypes.c_int
+    lib.acemd5_add_bias_hook.argtypes = [vp, cp, vp, vp, ctypes.c_int64, vp]
+    lib.acemd5_clear_bias_hooks.argtypes = [vp]
     lib.acemd5_initialize.argtypes = [vp]
     lib.acemd5_run.argtypes = [vp]
     lib.acemd5_natoms.argtypes = [vp]
     lib.acemd5_get_state.argtypes = [vp, dp, dp, dp, dp, i64p]
+    lib.acemd5_get_forces.argtypes = [vp, dp]
     lib.acemd5_destroy.argtypes = [vp]
     log_type = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
     _LOG_CALLBACK = log_type(_log_line)
@@ -133,6 +137,20 @@ class Engine:
             shape = (ctypes.c_uint64 * max(a.ndim, 1))(*a.shape)
             self._check(self._lib.acemd5_set_array(self._h, key, kind, a.ndim, shape, a.ctypes.data_as(ctypes.c_void_p)))
 
+    def add_bias_hook(self, name, compute_fn, step_fn=None, step_period=0, user_data=None):
+        """Register a C/CUDA GPU bias hook (ctypes function pointers / integer addresses) before initialize()."""
+        c_name = name.encode("utf-8") if name else None
+        self._check(self._lib.acemd5_add_bias_hook(
+            self._h, c_name,
+            ctypes.c_void_p(compute_fn or 0),
+            ctypes.c_void_p(step_fn or 0),
+            ctypes.c_int64(int(step_period)),
+            ctypes.c_void_p(user_data or 0),
+        ))
+
+    def clear_bias_hooks(self):
+        self._check(self._lib.acemd5_clear_bias_hooks(self._h))
+
     def initialize(self):
         self._check(self._lib.acemd5_initialize(self._h))
 
@@ -149,6 +167,15 @@ class Engine:
         dp = lambda x: x.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         self._check(self._lib.acemd5_get_state(self._h, dp(pos), dp(vel), dp(box), dp(tilt), ctypes.byref(step)))
         return pos, vel, box, tilt, step.value
+
+    def forces(self):
+        """Total forces (n x 3, kcal/mol/A) from the most recent force evaluation."""
+        n = self._lib.acemd5_natoms(self._h)
+        if n < 0:
+            self._raise()
+        frc = np.zeros((n, 3), dtype=np.float64)
+        self._check(self._lib.acemd5_get_forces(self._h, frc.ctypes.data_as(ctypes.POINTER(ctypes.c_double))))
+        return frc
 
     def close(self):
         if self._h:

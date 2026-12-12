@@ -16,6 +16,7 @@
 struct acemd5_engine {
   int device = -1;
   acemd::ArrayMap arrays;
+  std::vector<acemd::BiasHook> biasHooks;
   std::unique_ptr<acemd::Simulation> sim;
 };
 
@@ -44,6 +45,8 @@ int guarded(acemd5_engine* h, F&& f) {
 extern "C" {
 
 int acemd5_api_version(void) { return 1; }
+
+int acemd5_bias_api_version(void) { return 1; }
 
 const char* acemd5_last_error(void) { return gError.c_str(); }
 
@@ -89,12 +92,31 @@ int acemd5_set_string(acemd5_engine* h, const char* name, const char* value) {
   });
 }
 
+int acemd5_add_bias_hook(acemd5_engine* h, const char* name, acemd5_bias_compute_fn compute_fn,
+                         acemd5_bias_step_fn step_fn, int64_t step_period, void* user_data) {
+  return guarded(h, [&] {
+    if (!compute_fn && !step_fn) acemd::fail("add_bias_hook: compute_fn and step_fn cannot both be null");
+    if (step_period < 0) acemd::fail("add_bias_hook: step_period must be >= 0");
+    acemd::BiasHook hook;
+    hook.name = (name && *name) ? name : ("Bias " + std::to_string(h->biasHooks.size()));
+    hook.compute = compute_fn;
+    hook.onStep = step_fn;
+    hook.stepPeriod = step_period;
+    hook.userData = user_data;
+    h->biasHooks.push_back(std::move(hook));
+  });
+}
+
+int acemd5_clear_bias_hooks(acemd5_engine* h) {
+  return guarded(h, [&] { h->biasHooks.clear(); });
+}
+
 int acemd5_initialize(acemd5_engine* h) {
   return guarded(h, [&] {
     h->sim.reset();
     const acemd::EngineInput in = acemd::build_engine_input(h->arrays);
     h->arrays.clear();
-    h->sim = std::make_unique<acemd::Simulation>(in);
+    h->sim = std::make_unique<acemd::Simulation>(in, h->biasHooks);
   });
 }
 
@@ -124,6 +146,16 @@ int acemd5_get_state(acemd5_engine* h, double* positions, double* velocities, do
     if (box) { const auto b = h->sim->box(); std::memcpy(box, b.data(), sizeof(double) * 3); }
     if (tilt) { const auto t = h->sim->box_tilt(); std::memcpy(tilt, t.data(), sizeof(double) * 3); }
     if (step) *step = h->sim->step();
+  });
+}
+
+int acemd5_get_forces(acemd5_engine* h, double* forces) {
+  return guarded(h, [&] {
+    if (!h->sim) acemd::fail("get_forces: not initialized");
+    if (!forces) acemd::fail("get_forces: null buffer");
+    const size_t n = (size_t)h->sim->natoms();
+    const auto f = h->sim->forces();
+    std::memcpy(forces, f.data(), sizeof(double) * 3 * n);
   });
 }
 

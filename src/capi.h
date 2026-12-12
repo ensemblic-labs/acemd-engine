@@ -25,16 +25,52 @@ extern "C" {
 typedef struct acemd5_engine acemd5_engine;
 typedef void (*acemd5_log_callback)(const char* line);
 
+#define ACEMD5_BIAS_PHASE_MD        0
+#define ACEMD5_BIAS_PHASE_STEP0     1
+#define ACEMD5_BIAS_PHASE_MINIMIZE  2
+#define ACEMD5_BIAS_PHASE_BAROSTAT  3
+#define ACEMD5_BIAS_PHASE_RECOMPUTE 4
+
+#define ACEMD5_BIAS_STEP_OK               0
+#define ACEMD5_BIAS_STEP_DROP_GRAPHS      1
+#define ACEMD5_BIAS_STEP_RECOMPUTE_FORCES 2
+
+typedef struct acemd5_bias_context {
+  const void* pos;                     /* const float4* [natoms], wrapped A (hi word in mixed precision) */
+  const void* pos_lo;                  /* const float4* [natoms] or NULL (single precision) */
+  const void* images;                  /* const int4* [natoms], periodic image counts */
+  double box[3];                       /* reduced box diagonal (a.x, b.y, c.z) in A */
+  double box_tilt[3];                  /* reduced triclinic tilt (b.x, c.x, c.y) in A */
+  int natoms;
+  int nonperiodic;                     /* 1 if vacuum / implicit solvent, 0 if periodic */
+  float* force_ext;                    /* planar float[3 * natoms], kcal/mol/A; atomicAdd into this */
+  double* energy_out;                  /* device double* (1 element), kcal/mol; atomicAdd if with_energy != 0 */
+  int with_energy;                     /* 1 if energy_out must be updated */
+  int phase;                           /* ACEMD5_BIAS_PHASE_* */
+  const unsigned long long* step_ptr;  /* device step counter */
+  long long step_offset;               /* subtract from *step_ptr (clamped >= 0) */
+  double timestep_fs;
+  void* stream;                        /* cudaStream_t */
+} acemd5_bias_context;
+
+typedef void (*acemd5_bias_compute_fn)(const acemd5_bias_context* ctx, void* user_data);
+typedef int  (*acemd5_bias_step_fn)(int64_t step, const acemd5_bias_context* ctx, void* user_data);
+
 int acemd5_api_version(void);
+int acemd5_bias_api_version(void);
 const char* acemd5_last_error(void);
 void acemd5_set_log_callback(acemd5_log_callback cb);
 acemd5_engine* acemd5_create(int device);
 int acemd5_set_array(acemd5_engine* h, const char* name, char type, int rank, const uint64_t* shape, const void* data);
 int acemd5_set_string(acemd5_engine* h, const char* name, const char* value);
+int acemd5_add_bias_hook(acemd5_engine* h, const char* name, acemd5_bias_compute_fn compute_fn,
+                         acemd5_bias_step_fn step_fn, int64_t step_period, void* user_data);
+int acemd5_clear_bias_hooks(acemd5_engine* h);
 int acemd5_initialize(acemd5_engine* h);
 int acemd5_run(acemd5_engine* h);
 int acemd5_natoms(acemd5_engine* h);
 int acemd5_get_state(acemd5_engine* h, double* positions, double* velocities, double* box, double* tilt, int64_t* step);
+int acemd5_get_forces(acemd5_engine* h, double* forces);
 void acemd5_destroy(acemd5_engine* h);
 
 #ifdef __cplusplus

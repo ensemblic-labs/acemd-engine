@@ -362,7 +362,8 @@ std::vector<int> molecule_reference_atoms(const Topology& top) {
 
 }  // namespace
 
-Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
+Simulation::Simulation(const EngineInput& in, std::vector<BiasHook> biasHooks)
+    : cfg_(in.cfg), biasHooks_(std::move(biasHooks)) {
   if (cfg_.compactlj < 0) cfg_.compactlj = cfg_.fastmode;
   // The defaults are ants_swarm's: BCC Coulomb cutoff by the force budget with the composed near split, ACEMD 2's LJ
   // switch (with a model-screened C2 variant for ordinary LJ), no fastmode ramp (bccratio < 0: the budget
@@ -584,7 +585,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   force_.resize(n_);
   forcePme_.resize(n_);
   reduce_.resize(2);
-  energy_.resize(kNumEnergyTerms + nRestraints_ + 2);  // + intermolecular repulsion, implicit solvent
+  energy_.resize(kNumEnergyTerms + nRestraints_ + 2 + (int)biasHooks_.size());  // + repulsion, implicit, bias hooks
   if (gbParams_) {
     if (cfg_.barostat) fail("implicit solvent with a barostat is not supported");
     gb_ = std::make_unique<GbForce>(*gbParams_);
@@ -615,6 +616,11 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     rp.sigma = (float)r.sigma;
     rp.epsilon = (float)r.epsilon;
     repulsions_.push_back(std::move(rp));
+  }
+  if (!biasHooks_.empty()) {
+    if (!forceExt_.size()) { forceExt_.resize(n_); forceExt_.zero(stream_); }
+    for (const auto& bh : biasHooks_)
+      log_printf("# External GPU bias hook: \"%s\" (step_period=%lld)\n", bh.name.c_str(), (long long)bh.stepPeriod);
   }
   molRef_.upload(molecule_reference_atoms(top_), stream_);
 
@@ -679,7 +685,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   np.openmmSwitch = cfg_.openmmswitch;  // default: ACEMD 2's switch over the System's range (the LJ ramp below replaces either)
   np.allPairs = nonperiodic_;
   np.allowBlackwellTensor = constraints_ && !top_.charmm && top_.vsites.empty() && !in.sys.gb &&
-                           in.restraints.empty() && in.repulsions.empty() && !cfg_.barostat &&
+                           in.restraints.empty() && in.repulsions.empty() && biasHooks_.empty() && !cfg_.barostat &&
                            !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch;
   if (!cfg_.pme) np.rfDielectric = (float)cfg_.rfDielectric;
   const bool esp = cfg_.pme && cfg_.esp;
@@ -757,7 +763,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       if (defaultMesh && esp_.bcc && cfg_.bccratio<0 && !cfg_.ljpme && !cfg_.barostat && !box_.tri &&
           !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch &&
           !top_.charmm && top_.vsites.empty() && !gbParams_ && nRestraints_==0 && nRepulsions_==0 &&
-          cfg_.switching && top_.nLjTypes<=32 &&
+          biasHooks_.empty() && cfg_.switching && top_.nLjTypes<=32 &&
           hmax<=1.45*hmin && w>=.80 && q2>0.) {
         const double qScale=kCoulomb*q2/std::sqrt(n_);
         const double rmsBudget=std::min(.009, qScale*esp_.bccPairForceRms);
@@ -850,7 +856,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   if (!cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && cfg_.switching &&
       esp_.bcc && !smallBox_ && !box_.tri && cfg_.bccratio <= 0. && rigidWaterChargeFraction >= .80 &&
       !cfg_.ljpme && !cfg_.barostat && !cfg_.deterministic && !gbParams_ &&
-      !top_.charmm && top_.vsites.empty() && nRestraints_ == 0 && nRepulsions_ == 0 && top_.nLjTypes <= 32 &&
+      !top_.charmm && top_.vsites.empty() && nRestraints_ == 0 && nRepulsions_ == 0 && biasHooks_.empty() && top_.nLjTypes <= 32 &&
       !std::getenv("ACEMD_NO_C2_LJ")) {
     // Propose moving the outer support in by 40% of the original switching
     // width. Start just below the original switch to spread the change in
@@ -903,7 +909,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   np.modelRole3 = cfg_.bccratio < 0 && constraints_ && !fromCheckpoint &&
                   !cfg_.barostat && !cfg_.deterministic && !cfg_.ljpme &&
                   !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && !top_.charmm &&
-                  top_.vsites.empty() && !gb_ && !nRestraints_ && !nRepulsions_;
+                  top_.vsites.empty() && !gb_ && !nRestraints_ && !nRepulsions_ && biasHooks_.empty();
   // Keep untested integration and nonbonded modes on their original force path.
   np.splitCorrections = !cfg_.deterministic && !cfg_.fastmode && !cfg_.barostat && !cfg_.ljpme &&
                         !top_.charmm && !forceExt_.size() && !resumedFromCheckpoint_ && !nonperiodic_ &&
@@ -914,7 +920,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   // Trajectory format does not change the force path: output/energy steps
   // retain the original kernels, and the XTC/DCD writers are unchanged.
   if (nonbonded_->has_split_corrections() && !smallBox_ && !gbParams_ && top_.vsites.empty() &&
-      !nRestraints_ && !nRepulsions_) {
+      !nRestraints_ && !nRepulsions_ && biasHooks_.empty()) {
     const auto& active = nonbonded_->active_corrections();
     bonded_->prepare_tiles(active.data(), int(active.size()));
   }
@@ -973,7 +979,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     const bool flexSpread = !cfg_.ljpme && !cfg_.barostat && !cfg_.deterministic && !cfg_.fastmode &&
                             !top_.charmm && top_.vsites.empty() && cs.nWaters>0;
     const bool allowGatherPlan = flexSpread && constraints_ && !box_.tri && !nonperiodic_ &&
-        !fromCheckpoint && !gb_ && !nRestraints_ && !nRepulsions_ && !forceExt_.size();
+        !fromCheckpoint && !gb_ && !nRestraints_ && !nRepulsions_ && biasHooks_.empty() && !forceExt_.size();
     pme_ = std::make_unique<Pme>(top_.charge, K, alpha, boxDims_, esp ? &esp_ : nullptr, flexSpread, allowGatherPlan);
   }
   if (cfg_.ljpme) {
@@ -1186,7 +1192,12 @@ bool Simulation::barostat_move(long step, double energyOld) {
   CUDA_CHECK_LAUNCH();
   update_vsites(stream_);
   bool rebuilt = set_box({old[0] * f[0], old[1] * f[1], old[2] * f[2]});
-  compute_forces(true);
+  {
+    const int savedPhase = biasPhase_;
+    biasPhase_ = ACEMD5_BIAS_PHASE_BAROSTAT;
+    compute_forces(true);
+    biasPhase_ = savedPhase;
+  }
   const double energyNew = download_energies().potential();
   const double kT = kBoltzmann * cfg_.langevintemp;
   const double pressure = cfg_.barostatpressure * 1.4393264316e-5;  // bar -> kcal/mol/A^3
@@ -1239,6 +1250,54 @@ void Simulation::launch_restraints(bool withEnergy, cudaStream_t s) {
         withEnergy);
     CUDA_CHECK_LAUNCH();
   }
+  for (size_t h = 0; h < biasHooks_.size(); ++h) {
+    if (!biasHooks_[h].compute) continue;
+    acemd5_bias_context ctx = make_bias_context(h, withEnergy, biasPhase_, s);
+    biasHooks_[h].compute(&ctx, biasHooks_[h].userData);
+  }
+}
+
+acemd5_bias_context Simulation::make_bias_context(size_t hookIdx, bool withEnergy, int phase, cudaStream_t s) {
+  acemd5_bias_context ctx{};
+  ctx.pos = pos_.data();
+  ctx.pos_lo = pos_lo();
+  ctx.images = images_.data();
+  for (int d = 0; d < 3; ++d) { ctx.box[d] = boxDims_[d]; ctx.box_tilt[d] = boxTilt_[d]; }
+  ctx.natoms = n_;
+  ctx.nonperiodic = nonperiodic_ ? 1 : 0;
+  ctx.force_ext = reinterpret_cast<float*>(forceExt_.data());
+  ctx.energy_out = energy_.data() + kNumEnergyTerms + nRestraints_ + 2 + hookIdx;
+  ctx.with_energy = withEnergy ? 1 : 0;
+  ctx.phase = phase;
+  ctx.step_ptr = integrator_ ? integrator_->step_data() : nullptr;
+  ctx.step_offset = (integrator_ && integrator_->middle()) ? -1 : 0;
+  ctx.timestep_fs = cfg_.timestep;
+  ctx.stream = s;
+  return ctx;
+}
+
+void Simulation::invoke_bias_step_hooks(long step, int phase, bool& dropGraphs, bool& recomputeForces) {
+  if (biasHooks_.empty()) return;
+  bool any = false;
+  for (const auto& bh : biasHooks_) {
+    if (!bh.onStep) continue;
+    if (step == startStep_ || step == cfg_.run || (bh.stepPeriod > 0 && step % bh.stepPeriod == 0)) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) return;
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  for (size_t h = 0; h < biasHooks_.size(); ++h) {
+    const auto& bh = biasHooks_[h];
+    if (!bh.onStep) continue;
+    if (!(step == startStep_ || step == cfg_.run || (bh.stepPeriod > 0 && step % bh.stepPeriod == 0))) continue;
+    acemd5_bias_context ctx = make_bias_context(h, true, phase, stream_);
+    const int flags = bh.onStep((int64_t)step, &ctx, bh.userData);
+    if (flags < 0) fail("external bias hook '%s' failed at step %ld (status %d)", bh.name.c_str(), step, flags);
+    if (flags & ACEMD5_BIAS_STEP_DROP_GRAPHS) dropGraphs = true;
+    if (flags & ACEMD5_BIAS_STEP_RECOMPUTE_FORCES) recomputeForces = true;
+  }
 }
 
 void Simulation::launch_dispersion(bool withEnergy) {
@@ -1267,6 +1326,8 @@ Energies Simulation::download_energies() {
   out.external.assign(e.begin() + kNumEnergyTerms, e.begin() + kNumEnergyTerms + nRestraints_);
   out.repulsion = e[kNumEnergyTerms + nRestraints_];
   out.implicit = e[kNumEnergyTerms + nRestraints_ + 1];
+  out.bias.assign(e.begin() + kNumEnergyTerms + nRestraints_ + 2,
+                  e.begin() + kNumEnergyTerms + nRestraints_ + 2 + (int)biasHooks_.size());
   return out;
 }
 
@@ -1305,6 +1366,14 @@ std::vector<Vec3> Simulation::download_positions(bool unwrapped) {
 std::vector<Vec3> Simulation::download_velocities() {
   std::vector<float4> h;
   vel_.download(h, stream_);
+  std::vector<Vec3> out(n_);
+  for (int a = 0; a < n_; ++a) out[a] = {h[a].x, h[a].y, h[a].z};
+  return out;
+}
+
+std::vector<Vec3> Simulation::download_forces() {
+  std::vector<float4> h;
+  force_.download(h, stream_);
   std::vector<Vec3> out(n_);
   for (int a = 0; a < n_; ++a) out[a] = {h[a].x, h[a].y, h[a].z};
   return out;
@@ -1413,6 +1482,7 @@ void Simulation::report_acemd4(long step, const Energies& e, double ke) {
   for (size_t r = 0; r < e.external.size(); ++r) cols.push_back({strfmt("External %zu", r), strfmt("%.2f", e.external[r])});
   if (nRepulsions_) cols.push_back({"IntermolecularRepulsion", strfmt("%.2f", e.repulsion)});
   if (gb_) cols.push_back({"Implicit", strfmt("%.2f", e.implicit)});
+  for (size_t b = 0; b < e.bias.size(); ++b) cols.push_back({biasHooks_[b].name, strfmt("%.2f", e.bias[b])});
   cols.push_back({"Potential", strfmt("%.2f", pot)});
   cols.push_back({"Kinetic", strfmt("%.2f", ke)});
   cols.push_back({"Total", strfmt("%.2f", pot + ke)});
@@ -1547,6 +1617,11 @@ int Simulation::line_search(double dis, double tol, long maxEval, double* a, dou
 // search, without constraints, `minimize` - 1 iterations, no early stop. One row per iteration (step, potential,
 // largest force component) in $MINIMIZATION_CSV_OUT.
 void Simulation::minimize(long steps) {
+  struct PhaseGuard {
+    int& phase; int prev;
+    PhaseGuard(int& p, int next) : phase(p), prev(p) { phase = next; }
+    ~PhaseGuard() { phase = prev; }
+  } phaseGuard(biasPhase_, ACEMD5_BIAS_PHASE_MINIMIZE);
   if (pos_lo()) posLo_.zero(stream_);  // the minimiser moves the float positions only
   log_printf("#    CG:Running conjugate gradient minimization (CGMIN) for %ld steps...\n", steps);
   struct Swap {  // the full bonded set while minimising (ACEMD 4)
@@ -1663,6 +1738,7 @@ void Simulation::run() {
       for (int r = 0; r < nRestraints_; ++r) h += strfmt(",External %d", r);
       if (nRepulsions_) h += ",IntermolecularRepulsion";
       if (gb_) h += ",Implicit";
+      for (const auto& bh : biasHooks_) h += "," + bh.name;
       h += ",Potential,Kinetic,Total";
       for (int r = 0; r < nRestraints_; ++r) h += strfmt(",k%d", r);
       std::fprintf(csv_, "%s\n", h.c_str());
@@ -1680,7 +1756,17 @@ void Simulation::run() {
   stepStartTiming_ = stepLast_ = start;
   // Langevin random numbers and restraint k(step) are keyed on the absolute step (continuing from restart.chk)
   integrator_->set_step((uint64_t)start + 1, stream_);
-  compute_forces(true);
+  {
+    biasPhase_ = ACEMD5_BIAS_PHASE_STEP0;
+    compute_forces(true);
+    bool dropGraphs0 = false, recomputeForces0 = false;
+    invoke_bias_step_hooks(start, ACEMD5_BIAS_PHASE_STEP0, dropGraphs0, recomputeForces0);
+    if (recomputeForces0) {
+      biasPhase_ = ACEMD5_BIAS_PHASE_RECOMPUTE;
+      compute_forces(true);
+    }
+    biasPhase_ = ACEMD5_BIAS_PHASE_MD;
+  }
   if (velocitiesFromTemperature_ && start == 0 && integrator_->middle()) {
     half_step_back_kernel<<<blocks_for(n_, 256), 256, 0, stream_>>>(n_, vel_.data(), force_.data(),
                                                                     float(0.5 * cfg_.timestep / kAkmaFs));
@@ -1735,7 +1821,7 @@ void Simulation::run() {
   // Keep untested pathways on the generic drift.
   const bool specializeMiddle = esp_.bcc && !box_.tri && !nonbonded_->small() && !cfg_.barostat &&
       !cfg_.deterministic && !cfg_.ljpme && !cfg_.fastmode && !disp_ &&
-      !gb_ && !restraints_ && !nRepulsions_ && !forceExt_.size() && !vsiteAtom_.size() && !top_.charmm && !resumedFromCheckpoint_;
+      !gb_ && !restraints_ && !nRepulsions_ && biasHooks_.empty() && !forceExt_.size() && !vsiteAtom_.size() && !top_.charmm && !resumedFromCheckpoint_;
   auto stepBody = [&](long step, bool energyStep, bool wrapStep, bool exactVel) {
     int* const rebuildFlag = nonbonded_->rebuild_flag();  // the current Nonbonded's (the barostat may replace it)
     // Force/mesh scratch from the preceding step is now dead; clear it on
@@ -1820,6 +1906,8 @@ void Simulation::run() {
     const auto until = [&](long f) { return (f-(step%f))%f; };
     n = std::min({n,until(period),until(kCoordWrapFreq)});
     if (cfg_.barostat) n = std::min(n,until(kBarostatFreq));
+    for (const auto& bh : biasHooks_)
+      if (bh.onStep && bh.stepPeriod > 0) n = std::min(n, until(bh.stepPeriod));
     return n;
   };
   // Captured graphs hold the box and object pointers: drop them after a box change
@@ -1844,9 +1932,15 @@ void Simulation::run() {
     bool wrapStep = step % kCoordWrapFreq == 0;
     bool energyStep = step % period == 0 || step == cfg_.run;
     const bool baroStep = cfg_.barostat && step % kBarostatFreq == 0;
+    bool biasStep = false;
+    for (const auto& bh : biasHooks_)
+      if (bh.onStep && (step == cfg_.run || (bh.stepPeriod > 0 && step % bh.stepPeriod == 0))) {
+        biasStep = true;
+        break;
+      }
     // velocities used after this step (energies, trajectory, restart): remove the COM motion now
     const bool exactVel = energyStep;
-    if (useGraphs && !wrapStep && !exactVel && !baroStep) {
+    if (useGraphs && !wrapStep && !exactVel && !baroStep && !biasStep) {
       const bool grouped=batch>1 && useGraphs && available(step)>=batch;
       const int nSteps=grouped?batch:1;
       cudaGraphExec_t& g=grouped?graphBatch:graph1;
@@ -1884,9 +1978,20 @@ void Simulation::run() {
       // No observation or periodic wrap lies inside this verified span.
       if (grouped) { step += nSteps-1; continue; }
     } else {
-      stepBody(step, energyStep || baroStep, wrapStep, exactVel);
+      stepBody(step, energyStep || baroStep || biasStep, wrapStep, exactVel);
       if (debugSync && debugMode == 'e') CUDA_CHECK(cudaDeviceSynchronize());
       else if (debugSync) debug_check(step, "eager");
+    }
+
+    if (biasStep) {
+      bool dropGraphs = false, recomputeForces = false;
+      invoke_bias_step_hooks(step, ACEMD5_BIAS_PHASE_MD, dropGraphs, recomputeForces);
+      if (dropGraphs) drop_graphs();
+      if (recomputeForces) {
+        biasPhase_ = ACEMD5_BIAS_PHASE_RECOMPUTE;
+        compute_forces(energyStep || baroStep, true);
+        biasPhase_ = ACEMD5_BIAS_PHASE_MD;
+      }
     }
 
     if (energyStep) {

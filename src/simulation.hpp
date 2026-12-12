@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "bonded.hpp"
+#include "capi.h"
 #include "config.hpp"
 #include "engine_input.hpp"
 #include "gb_params.hpp"
@@ -20,21 +21,32 @@ namespace acemd {
 
 class GbForce;
 
+struct BiasHook {
+  std::string name;
+  acemd5_bias_compute_fn compute = nullptr;
+  acemd5_bias_step_fn onStep = nullptr;
+  int64_t stepPeriod = 0;
+  void* userData = nullptr;
+};
+
 struct Energies {
   double bond = 0, angle = 0, dihedral = 0, elec = 0, vdw = 0;
   double ureyBradley = 0, improper = 0, cmap = 0;  // CHARMM
   std::vector<double> external;  // per restraint
   double repulsion = 0;          // intermolecularRepulsion (all forces)
   double implicit = 0;           // generalized Born implicit solvent
+  std::vector<double> bias;      // per external GPU bias hook
   double external_total() const { double s = 0; for (double e : external) s += e; return s; }
+  double bias_total() const { double s = 0; for (double e : bias) s += e; return s; }
   double potential() const {
-    return bond + angle + dihedral + ureyBradley + improper + cmap + elec + vdw + external_total() + repulsion + implicit;
+    return bond + angle + dihedral + ureyBradley + improper + cmap + elec + vdw + external_total() + repulsion +
+           implicit + bias_total();
   }
 };
 
 class Simulation {
  public:
-  explicit Simulation(const EngineInput& in);
+  explicit Simulation(const EngineInput& in, std::vector<BiasHook> biasHooks = {});
   ~Simulation();
   Simulation(const Simulation&) = delete;
   Simulation& operator=(const Simulation&) = delete;
@@ -44,6 +56,7 @@ class Simulation {
   long step() const { return currentStep_; }
   std::vector<Vec3> positions() { return download_positions(true); }  // A, unwrapped
   std::vector<Vec3> velocities() { return download_velocities(); }    // A / AKMA time
+  std::vector<Vec3> forces() { return download_forces(); }            // kcal/mol/A
   std::array<double, 3> box() const { return boxDims_; }               // reduced box: diagonal and tilt
   std::array<double, 3> box_tilt() const { return boxTilt_; }
 
@@ -73,6 +86,9 @@ class Simulation {
   // Monte Carlo barostat move (as OpenMM's MonteCarlo(Anisotropic/Membrane)Barostat); returns true if accepted
   bool barostat_move(long step, double energyOld);
   std::vector<Vec3> download_velocities();
+  std::vector<Vec3> download_forces();
+  acemd5_bias_context make_bias_context(size_t hookIdx, bool withEnergy, int phase, cudaStream_t s);
+  void invoke_bias_step_hooks(long step, int phase, bool& dropGraphs, bool& recomputeForces);
 
   Config cfg_;
   Topology top_;
@@ -128,6 +144,8 @@ class Simulation {
   };
   std::vector<Repulsion> repulsions_;
   int nRestraints_ = 0, nRepulsions_ = 0;  // as in the input (energy columns)
+  std::vector<BiasHook> biasHooks_;
+  int biasPhase_ = ACEMD5_BIAS_PHASE_MD;
   DeviceBuffer<float3> forceExt_;
   DeviceBuffer<int4> images_;   // periodic images removed by wrapping: unwrapped = pos + images * L
   NonbondedParams np_{};
